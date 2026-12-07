@@ -1,0 +1,11 @@
+# Raw exports and generated workbooks hold record-level or value-level data: never commit.
+exports/
+output/
+tests/samples/
+tests/output/
+.venv/
+wheels/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store

@@ -1,0 +1,5 @@
+# Keep text files LF in the repo regardless of OS (Windows checkouts convert as configured).
+* text=auto eol=lf
+*.bat text eol=crlf
+*.xlsx binary
+*.xls binary

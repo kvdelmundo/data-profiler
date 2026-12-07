@@ -1,0 +1,122 @@
+# Data profiling config. Paths are relative to the repo folder (data-profiling/).
+#
+# Workflow per object:
+#   1. python -m profiler queries      -> writes metadata + extraction + count queries to queries/
+#   2. Whoever has production access runs them and saves the results:
+#        metadata exports  -> metadata/<system>/     (field names/types/picklists only; safe to commit)
+#        data exports      -> exports/<system>/      (git-ignored; never commit)
+#        count query result and the UI record count -> count_query_result / ui_count below
+#   3. python -m profiler check
+#   4. python -m profiler profile      -> output/<system>/<system>_data_profile_<timestamp>.xlsx
+#
+# Objects below are placeholders: replace them with the agreed in-scope list.
+
+workspace:
+  output_dir: output
+  queries_dir: queries
+  # `profile` refuses to run unless every variable below is set to the value shown.
+  # Set it only on the US-hosted workspace machine (e.g. in its user/system environment).
+  require_env:
+    PROFILING_REGION: US
+  # allowed_hostnames: ['^us-.*']    # optional extra check: regex on the machine's hostname
+
+settings:
+  top_n: 10
+  pattern_top_n: 10
+  max_pattern_length: 40
+  picklist_max_distinct: 50     # fields with no metadata and this many distinct values or fewer are treated as code lists
+  last_modified_bucket: month   # month | year
+  null_values: [""]             # tokens counted as null; systems can override (e.g. SQL exports with NULL)
+
+sensitive:
+  # Field names matching these (case-insensitive regex) are excluded from queries and never read.
+  # Agree this list with the data owner / security; it is applied on top of exclude_fields per object.
+  exclude_name_patterns:
+    - "ssn|social_?sec"
+    - "tax_?id|^tin$|_tin(__c)?$|^ein$|_ein(__c)?$"
+    - "birth|dob$"
+    - "passport|driver_?lic|national_?id"
+    - "card_?num|cc_?num|cvv|iban|routing|account_?num|bank_?acc"
+    - "password|secret|token"
+    - "salary|wage"
+    - "diagnos|medical|health"
+  # Salesforce FieldDefinition.SecurityClassification values to exclude (from the fields.soql export).
+  exclude_security_classifications: [Restricted, MissionCritical]
+  # Safety net: fields whose values look like these are masked in the workbook and flagged.
+  value_detectors: [ssn, card_number]
+
+systems:
+  salesforce:
+    type: salesforce
+    query_language: soql            # queries run in Data Loader / Salesforce Inspector
+    objects:
+      - name: Account
+        core: true
+        file: exports/salesforce/Account*.csv          # glob; Data Loader split files are combined
+        metadata: metadata/salesforce/Account.fields.csv
+        picklist_file: metadata/salesforce/Account.picklists.csv
+        exclude_fields: []          # explicit field API names to exclude
+        mask_values: []             # profiled, but min/max/top values hidden (e.g. free-text names)
+        # where: "IsDeleted = false"
+        count_query_result:         # number returned by queries/salesforce/Account.count.soql
+        ui_count:                   # count seen in the Salesforce UI (list view / report)
+      - name: Contact
+        core: true
+        file: exports/salesforce/Contact*.csv
+        metadata: metadata/salesforce/Contact.fields.csv
+        picklist_file: metadata/salesforce/Contact.picklists.csv
+      - name: Opportunity
+        core: true
+        deferred: "Example: waiting for production export approval"
+
+  netsuite:
+    type: netsuite
+    query_language: suiteql         # run in SuiteQL (e.g. a SuiteQL query tool) or adapt for ODBC
+    objects:
+      - name: customer
+        core: true
+        file: exports/netsuite/customer*.csv
+        # NetSuite has no simple metadata query: list the in-scope fields here (allow-list).
+        fields:
+          - {name: id, type: integer}
+          - {name: entityid, type: varchar}
+          - {name: companyname, type: varchar}
+          - {name: datecreated, type: date}
+          - {name: lastmodifieddate, type: timestamp}
+
+  opus:
+    type: sql                       # SQL Server, queried through SSMS
+    query_language: sql
+    quote_identifiers: "[]"         # '"' (ANSI/Oracle/Postgres), '[]' (SQL Server), '`' (MySQL), '' (none)
+    null_values: ["", "NULL"]       # SSMS writes NULL for nulls
+    type_map: {timestamp: binary}   # SQL Server timestamp is a rowversion, not a date -> excluded
+    objects:
+      - name: example_table         # file names use this; replace with the real table
+        source_name: dbo.example_table
+        core: true
+        file: exports/opus/example_table.csv
+        metadata: metadata/opus/example_table.columns.csv   # SSMS result of queries/opus/example_table.columns.sql
+        last_modified_field: updated_at                     # set to the table's real audit column, if any
+        exclude_fields: []          # cryptic sensitive columns the name patterns miss
+        count_query_result:
+        ui_count:
+
+  track:
+    type: sql
+    query_language: sql
+    quote_identifiers: '"'
+    null_values: ["", "NULL"]
+    objects:
+      - name: example_table
+        core: true
+        deferred: "Example: table list not yet confirmed"
+
+  neo:
+    type: sql
+    query_language: sql
+    quote_identifiers: '"'
+    null_values: ["", "NULL"]
+    objects:
+      - name: example_table
+        core: true
+        deferred: "Example: table list not yet confirmed"

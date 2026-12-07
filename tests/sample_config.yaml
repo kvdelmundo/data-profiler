@@ -1,0 +1,73 @@
+# Test config: profiles the synthetic exports made by tests/make_sample_data.py.
+# Paths are relative to the repo folder (the parent of the config's folder),
+# so this file sits in tests/ and the samples in tests/samples/.
+workspace:
+  output_dir: tests/output
+  queries_dir: tests/output/queries
+  require_env: {PROFILING_REGION: US}
+
+sensitive:
+  exclude_name_patterns: ["(?i)ssn", "(?i)tax_?id", "(?i)birth"]
+  exclude_security_classifications: [Restricted, MissionCritical]
+  value_detectors: [ssn, card_number]
+
+systems:
+  salesforce:
+    type: salesforce
+    query_language: soql
+    objects:
+      - name: Account
+        core: true
+        file: tests/samples/salesforce/Account_clean.csv
+        metadata: tests/samples/metadata/salesforce_Account_fields.csv
+        count_query_result: 1200
+        ui_count: 1200
+      - name: Contact
+        core: true
+        file: tests/samples/salesforce/Contact_part*.csv
+        metadata: tests/samples/metadata/salesforce_Contact_fields.csv
+        picklist_file: tests/samples/metadata/salesforce_Contact_picklists.csv
+        on_excluded_columns: skip
+        count_query_result: 805
+      - name: Region__c
+        file: tests/samples/salesforce/Region__c.csv
+      - name: Opportunity
+        core: true
+        deferred: "Export not yet provided by the production admin"
+  netsuite:
+    type: netsuite
+    query_language: suiteql
+    objects:
+      - name: customer
+        core: true
+        file: tests/samples/netsuite/customer.csv
+        fields:
+          - {name: id, type: integer}
+          - {name: entityid, type: varchar}
+          - {name: companyname, type: varchar}
+          - {name: category, type: select}
+          - {name: isinactive, type: varchar}
+          - {name: balance, type: decimal}
+          - {name: datecreated, type: date}
+          - {name: lastmodifieddate, type: timestamp}
+  opus:
+    type: sql
+    query_language: sql
+    quote_identifiers: "[]"
+    null_values: ["", "NULL"]
+    type_map: {timestamp: binary}     # SQL Server timestamp = rowversion, not a date
+    objects:
+      - name: policy
+        source_name: dbo.policy
+        core: true
+        file: tests/samples/opus/policy.xlsx
+        last_modified_field: updated_at
+      - name: claim
+        source_name: dbo.claim
+        core: true
+        file: tests/samples/opus/claim.csv
+        metadata: tests/samples/metadata/opus_claim.columns.csv
+        count_query_result: 300
+      - name: account_bad_export
+        file: tests/samples/salesforce/Account_extract.csv
+        metadata: tests/samples/metadata/salesforce_Account_fields.csv
