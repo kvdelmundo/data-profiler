@@ -11,7 +11,7 @@ from .config import ConfigError, resolve_path
 
 
 def resolve_fields(cfg: dict, obj_cfg: dict, header: list[str] | None, type_map: dict | None = None
-                   ) -> tuple[list[M.FieldMeta], list[M.ExcludedField], list[str]]:
+                   ) -> tuple[list[M.FieldMeta], list[M.ExcludedField], list[M.AllowedField], list[str]]:
     """Combine metadata + export header, then remove sensitive fields."""
     warnings: list[str] = []
     metas = inputs.load_metadata(cfg, obj_cfg, type_map)
@@ -26,8 +26,8 @@ def resolve_fields(cfg: dict, obj_cfg: dict, header: list[str] | None, type_map:
             warnings.append(f"{len(extra)} export column(s) not in metadata; types inferred: "
                             + ", ".join(extra[:15]) + (" …" if len(extra) > 15 else ""))
             metas += [M.FieldMeta(name=h) for h in extra]
-    allowed, excluded = safety.split_fields(metas, obj_cfg, cfg)
-    return allowed, excluded, warnings
+    allowed, excluded, overridden, split_warns = safety.split_fields(metas, obj_cfg, cfg)
+    return allowed, excluded, overridden, warnings + split_warns
 
 
 def _deferred(system: str, obj_cfg: dict) -> M.ObjectResult:
@@ -65,8 +65,9 @@ def profile_object(cfg: dict, system: str, sys_cfg: dict, obj_cfg: dict,
                 res.warnings.append(f"{f.name} read as {inputs.detect_encoding(f)} (not UTF-8).")
         lower = {h.lower(): h for h in header}
 
-        allowed, excluded, warns = resolve_fields(cfg, obj_cfg, header, sys_cfg.get("type_map"))
+        allowed, excluded, overridden, warns = resolve_fields(cfg, obj_cfg, header, sys_cfg.get("type_map"))
         res.excluded = excluded
+        res.allowed = overridden
         res.warnings += warns
 
         present_excluded = [e.name for e in excluded if e.name.lower() in lower]
@@ -138,7 +139,7 @@ def generate_queries(cfg: dict, system: str, sys_cfg: dict) -> list[tuple[str, s
             d.mkdir(parents=True, exist_ok=True)
             queries.write_text(d / f"{o['name']}.{suffix}", text)
         try:
-            allowed, excluded, _ = resolve_fields(cfg, o, None, sys_cfg.get("type_map"))
+            allowed, excluded, _, _ = resolve_fields(cfg, o, None, sys_cfg.get("type_map"))
         except ConfigError:
             msgs.append((o["name"], "metadata queries written; add the metadata export to config, "
                                     "then re-run to get the extraction query" if md else

@@ -41,6 +41,13 @@ class ExcludedField:
 
 
 @dataclass
+class AllowedField:
+    """A field kept by allow_fields although a sensitive name pattern matched it."""
+    name: str
+    reason: str
+
+
+@dataclass
 class ObjectResult:
     system: str
     object: str
@@ -56,6 +63,7 @@ class ObjectResult:
     last_modified: list = field(default_factory=list)   # list[dict]
     last_modified_field: str = ""
     excluded: list[ExcludedField] = field(default_factory=list)
+    allowed: list[AllowedField] = field(default_factory=list)   # allow_fields overrides of name patterns
     query_file: str = ""
     count_query: str = ""
     warnings: list[str] = field(default_factory=list)

@@ -89,7 +89,7 @@ NetSuite has no simple metadata query, so list in-scope NetSuite fields under `f
   * **Field statistics**: row count, null count and %, whitespace-only count, populated %, distinct count and %, min and max (numeric, date or lexical), min and max length, date min and max, format-pattern count and top patterns (`A`=upper, `a`=lower, `9`=digit), top values with counts, picklist values defined vs used, defined-but-unused, used-but-not-defined, and flags.
   * **Picklist / code-list usage**: count per value, plus whether each value is defined and active.
   * **Last-modified distribution**: records per month (or year) with cumulative %.
-* **Excluded fields**: every field removed before extraction and the reason. Names only.
+* **Excluded fields**: every field removed before extraction and the reason, plus fields kept by `allow_fields` despite matching a name pattern (status *Allowed (profiled)*, with the pattern). Names only.
 * **Run info**: run time, config, repo commit, versions, settings, sensitive rules, and input files with SHA-256 hashes.
 
 Flags include *Always empty*, *>95% null*, *Constant value*, *Unique (candidate key)*, *Mixed formats*, *values not in picklist definition*, *inactive picklist values still in use*, *future dates*, *dates before 1900*, *non-numeric values*, *unparseable dates*, *leading/trailing spaces*, and *values look like ssn/card_number*.
@@ -97,12 +97,13 @@ Flags include *Always empty*, *>95% null*, *Constant value*, *Unique (candidate 
 ## Sensitive data controls
 
 1. **Before extraction**, fields are removed from the generated queries if they match `exclude_fields`, `exclude_name_patterns`, or a Salesforce `SecurityClassification` in `exclude_security_classifications`. Because only allow-listed fields are queried, sensitive values never leave the system.
+   `allow_fields` (per object) keeps a column that a name pattern matched by mistake, for example a row ID like `InvoiceTaxId` that matches `tax_?id`. It overrides name patterns only. A column listed in both `exclude_fields` and `allow_fields` stays excluded, with a warning. Security classifications and binary types still exclude the column. Allowed columns go into the generated query, still pass through the value detectors and `mask_values`, and are listed on the **Excluded fields** tab as *Allowed (profiled)* with the pattern they matched. They are not counted in *Fields excluded*. Names in `allow_fields` that aren't in the source get a "not found" note.
 2. **On read**, if an export still contains an excluded column, the object **fails** by default (`on_excluded_columns: error`). With `skip`, the column is never loaded and a warning asks for the file to be replaced.
 3. **Safety net**: if a profiled field's values look like SSNs or card numbers, the workbook masks its values and min/max and flags the field for review. `mask_values` hides values for fields you choose. Long-text fields are profiled by length only.
 4. **Workspace guard**: `profile` refuses to run unless `PROFILING_REGION=US` (or whatever `workspace.require_env` says) is set. Set that variable only on the US-hosted workspace.
 5. `exports/` and `output/` are git-ignored. Commit `config/`, `queries/`, `metadata/`, and the code, never data.
 
-Review the **Excluded fields** tab with the data owner. Name patterns can also catch legitimate fields; to keep one, rename the pattern or list the field explicitly.
+Review the **Excluded fields** tab with the data owner. Name patterns can also catch legitimate fields; to keep one, list it in the object's `allow_fields` rather than editing the global patterns.
 
 ## Acceptance-criteria mapping
 

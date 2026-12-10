@@ -160,6 +160,20 @@ def main(out: Path):
             "modified_on": _dt(2024).strftime("%Y-%m-%d %H:%M:%S.0000000"),
         })
     pd.DataFrame(rows).to_csv(op / "claim.csv", index=False, encoding="utf-16")
+
+    # OPUS invoice taxes: InvoiceTaxId is a row ID that a tax_?id name pattern flags by mistake
+    # (allow_fields false alarm). OldTaxIdNo also matches and holds SSN-shaped fake values, so the
+    # value detector must still mask it when it is allowed.
+    pd.DataFrame([
+        ("InvoiceTaxId", "int", ""), ("InvoiceId", "int", ""), ("TaxCode", "varchar", "10"),
+        ("TaxAmt", "decimal", ""), ("OldTaxIdNo", "varchar", "11"),
+    ], columns=["COLUMN_NAME", "DATA_TYPE", "CHARACTER_MAXIMUM_LENGTH"]).to_csv(
+        meta / "opus_invoice_taxes.columns.csv", index=False)
+    pd.DataFrame([{
+        "InvoiceTaxId": str(i + 1), "InvoiceId": str(5000 + i // 3), "TaxCode": R.choice(["VAT", "GST", "NONE"]),
+        "TaxAmt": f"{R.uniform(1, 500):.2f}",
+        "OldTaxIdNo": f"{R.randint(100,899)}-{R.randint(10,99)}-{R.randint(1000,9999)}",
+    } for i in range(150)]).to_csv(op / "invoice_taxes.csv", index=False)
     print(f"Sample data written to {out}")
 
 

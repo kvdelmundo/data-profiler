@@ -198,12 +198,16 @@ def write(path: Path, system: str, results: list[ObjectResult], run_info: list[t
             _object_tab(wb.create_sheet(tab_names[res.object]), res)
 
     ex = wb.create_sheet("Excluded fields")
-    ex["A1"] = "Fields excluded before extraction (names only; no values are read)"
+    ex["A1"] = ("Fields excluded before extraction (names only; no values are read), and fields kept by "
+                "allow_fields although a sensitive name pattern matched them")
     ex["A1"].font = SEC_FONT
-    ex_rows = [{"Object": r.object, "Field": e.name, "Reason": e.reason}
+    ex_cols = ["Object", "Field", "Status", "Reason"]
+    ex_rows = [{"Object": r.object, "Field": e.name, "Status": "Excluded", "Reason": e.reason}
                for r in results for e in r.excluded]
-    _table(ex, 3, ["Object", "Field", "Reason"], ex_rows)
-    _widths(ex, ["Object", "Field", "Reason"])
+    ex_rows += [{"Object": r.object, "Field": a.name, "Status": "Allowed (profiled)", "Reason": a.reason}
+                for r in results for a in r.allowed]
+    _table(ex, 3, ex_cols, ex_rows)
+    _widths(ex, ex_cols)
     ex.column_dimensions["A"].width = 26
 
     ri = wb.create_sheet("Run info")

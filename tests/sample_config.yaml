@@ -71,3 +71,26 @@ systems:
       - name: account_bad_export
         file: tests/samples/salesforce/Account_extract.csv
         metadata: tests/samples/metadata/salesforce_Account_fields.csv
+      # allow_fields cannot override a security classification (Tax_ID__c is Restricted)
+      - name: account_allow_restricted
+        file: tests/samples/salesforce/Account_extract.csv
+        metadata: tests/samples/metadata/salesforce_Account_fields.csv
+        allow_fields: [Tax_ID__c]
+      # allow_fields keeps name-pattern false alarms (case-insensitive); NoSuchCol is a typo
+      - name: invoice_taxes
+        source_name: dbo.InvoiceTaxes
+        file: tests/samples/opus/invoice_taxes.csv
+        metadata: tests/samples/metadata/opus_invoice_taxes.columns.csv
+        allow_fields: [invoicetaxid, OldTaxIdNo, NoSuchCol]
+      - name: invoice_taxes_no_allow
+        source_name: dbo.InvoiceTaxes
+        file: tests/samples/opus/invoice_taxes.csv
+        metadata: tests/samples/metadata/opus_invoice_taxes.columns.csv
+      # exclude_fields wins over allow_fields
+      - name: invoice_taxes_both
+        source_name: dbo.InvoiceTaxes
+        file: tests/samples/opus/invoice_taxes.csv
+        metadata: tests/samples/metadata/opus_invoice_taxes.columns.csv
+        exclude_fields: [InvoiceTaxId]
+        allow_fields: [InvoiceTaxId, OldTaxIdNo]
+        on_excluded_columns: skip

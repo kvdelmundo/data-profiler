@@ -98,6 +98,9 @@ systems:
         metadata: metadata/opus/example_table.columns.csv   # SSMS result of queries/opus/example_table.columns.sql
         last_modified_field: updated_at                     # set to the table's real audit column, if any
         exclude_fields: []          # cryptic sensitive columns the name patterns miss
+        # allow_fields: [InvoiceTaxId]  # keep columns a name pattern flags by mistake (e.g. a row ID
+        #                               # matching tax_?id). Doesn't override exclude_fields or security
+        #                               # classifications; value detectors and mask_values still apply.
         count_query_result:
         ui_count:
 

@@ -10,7 +10,7 @@ import json
 from dataclasses import fields as dc_fields
 from pathlib import Path
 
-from .model import ExcludedField, ObjectResult
+from .model import AllowedField, ExcludedField, ObjectResult
 
 _RESULT_FIELDS = {f.name for f in dc_fields(ObjectResult)}
 
@@ -18,6 +18,7 @@ _RESULT_FIELDS = {f.name for f in dc_fields(ObjectResult)}
 def from_dict(d: dict) -> ObjectResult:
     d = {k: v for k, v in d.items() if k in _RESULT_FIELDS}
     d["excluded"] = [ExcludedField(**e) for e in d.get("excluded") or []]
+    d["allowed"] = [AllowedField(**e) for e in d.get("allowed") or []]   # absent in older run files
     return ObjectResult(**d)
 
 

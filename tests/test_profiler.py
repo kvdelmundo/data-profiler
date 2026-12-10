@@ -177,3 +177,76 @@ def test_table_by_table_then_combine(monkeypatch, tmp_path):
         assert rows["claim"][6] == 300                                               # count from config
     finally:
         cfg_path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- allow_fields
+def test_allow_fields_profiles_pattern_false_alarm():
+    r = _results("opus")["invoice_taxes"]
+    assert r["status"] == "Profiled", r["reason"]
+    f = {x["Field"]: x for x in r["fields"]}
+    assert "InvoiceTaxId" in f and "OldTaxIdNo" in f
+    allowed = {a["name"]: a["reason"] for a in r["allowed"]}
+    assert allowed["InvoiceTaxId"] == "Allowed by allow_fields (matched pattern: (?i)tax_?id)"
+    assert "InvoiceTaxId" not in {e["name"] for e in r["excluded"]}
+    # typo in allow_fields is noted, like exclude_fields typos
+    assert {"name": "nosuchcol", "reason": "Listed in allow_fields but not found in source"} in r["excluded"]
+
+
+def test_allowed_field_still_runs_value_detectors():
+    f = {x["Field"]: x for x in _results("opus")["invoice_taxes"]["fields"]}
+    assert f["OldTaxIdNo"]["Top values"] == "(masked)" and f["OldTaxIdNo"]["Min"] is None
+    assert "ssn" in f["OldTaxIdNo"]["Flags"]
+    raw = pd.read_csv(ROOT / "tests/samples/opus/invoice_taxes.csv", dtype=str)
+    text = _workbook_text("opus")
+    assert not any(v in text for v in raw["OldTaxIdNo"])
+
+
+def test_pattern_match_without_allow_fields_still_fails():
+    r = _results("opus")["invoice_taxes_no_allow"]
+    assert r["status"] == "Failed" and "InvoiceTaxId" in r["reason"] and "OldTaxIdNo" in r["reason"]
+    assert r["allowed"] == []
+
+
+def test_exclude_fields_wins_over_allow_fields():
+    r = _results("opus")["invoice_taxes_both"]
+    assert r["status"] == "Profiled"
+    assert "InvoiceTaxId" not in {x["Field"] for x in r["fields"]}
+    assert {e["name"]: e["reason"] for e in r["excluded"]}["InvoiceTaxId"] == "Listed in exclude_fields"
+    assert [a["name"] for a in r["allowed"]] == ["OldTaxIdNo"]
+    assert any("both exclude_fields and allow_fields" in w for w in r["warnings"])
+
+
+def test_allow_fields_does_not_override_security_classification():
+    r = _results("opus")["account_allow_restricted"]
+    assert r["status"] == "Failed" and "Tax_ID__c" in r["reason"]
+    assert {e["name"]: e["reason"] for e in r["excluded"]}["Tax_ID__c"] == "Security classification: Restricted"
+    assert r["allowed"] == []
+
+
+def test_allowed_fields_in_query_and_workbook():
+    assert main(["queries", "-c", CFG]) == 0
+    q = (OUT / "queries" / "opus" / "invoice_taxes.sql").read_text()
+    assert "[InvoiceTaxId]" in q and "[OldTaxIdNo]" in q and "FROM [dbo].[InvoiceTaxes]" in q
+    q = (OUT / "queries" / "opus" / "invoice_taxes_no_allow.sql").read_text()
+    assert "InvoiceTaxId" not in q and "OldTaxIdNo" not in q
+    q = (OUT / "queries" / "opus" / "invoice_taxes_both.sql").read_text()
+    assert "InvoiceTaxId" not in q and "[OldTaxIdNo]" in q
+
+    wb = load_workbook(sorted((OUT / "opus").glob("*.xlsx"))[-1])
+    ex = list(wb["Excluded fields"].iter_rows(min_row=3, values_only=True))
+    assert ex[0] == ("Object", "Field", "Status", "Reason")
+    assert ("invoice_taxes", "InvoiceTaxId", "Allowed (profiled)",
+            "Allowed by allow_fields (matched pattern: (?i)tax_?id)") in ex
+    assert ("invoice_taxes_both", "InvoiceTaxId", "Excluded", "Listed in exclude_fields") in ex
+    hdr = [c.value for c in wb["Summary"][4]]
+    rows = {r[1]: r for r in wb["Summary"].iter_rows(min_row=5, values_only=True) if r[1]}
+    assert rows["invoice_taxes"][hdr.index("Fields excluded")] is None          # allowed ones not counted
+    assert rows["invoice_taxes"][hdr.index("Fields profiled")] == 5
+    assert rows["invoice_taxes_both"][hdr.index("Fields excluded")] == 1
+
+
+def test_old_run_json_without_allowed_still_loads():
+    from profiler.results import from_dict
+    r = from_dict({"system": "opus", "object": "x", "core": False, "status": "Profiled",
+                   "excluded": [{"name": "a", "reason": "Listed in exclude_fields"}]})
+    assert r.allowed == [] and r.excluded[0].name == "a"

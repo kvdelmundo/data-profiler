@@ -15,7 +15,7 @@ Task it serves: measure the actual content and shape of data in each in-scope sy
 ## Hard constraints (do not break these)
 
 - **No connections to source systems.** We only have production access, so nothing in this code may connect to Salesforce, NetSuite or any database. All input is files. Don't add API clients, ODBC drivers, or credentials handling unless the user explicitly asks.
-- **Sensitive fields must never be extracted or shown.** Exclusion happens *before* query generation (`safety.split_fields`). Generated queries list allowed fields explicitly — never `SELECT *` / `FIELDS(ALL)`. Excluded columns found in an export fail the object by default. Don't weaken these defaults.
+- **Sensitive fields must never be extracted or shown.** Exclusion happens *before* query generation (`safety.split_fields`). Per-object `allow_fields` may override **name-pattern** matches only — never `exclude_fields` (stays excluded + warning), security classifications, or binary types; allowed columns still go through value detectors and `mask_values`. Generated queries list allowed fields explicitly — never `SELECT *` / `FIELDS(ALL)`. Excluded columns found in an export fail the object by default. Don't weaken these defaults.
 - **Profiling runs only in the US-hosted workspace.** `profile` checks `workspace.require_env` (default `PROFILING_REGION=US`). Keep the guard.
 - **Never commit data.** `exports/`, `output/`, `tests/samples/`, `tests/output/` are git-ignored. Workbooks contain top values, so they're treated as data too.
 - Generated queries must stay **deterministic** (no timestamps/comments; SOQL doesn't support comments anyway) so git diffs show only real changes.
@@ -80,6 +80,7 @@ tests/                  make_sample_data.py (fake data), sample_config.yaml, tes
 - Last-modified field: `last_modified_field` in config, else auto-detected from common names (`stats.LAST_MOD_CANDIDATES`).
 - `type_map` (per system) overrides type mapping, e.g. SQL Server `timestamp` → `binary`. Binary-typed fields are excluded in `safety.split_fields`. Metadata with `CHARACTER_MAXIMUM_LENGTH` -1 or >4000 becomes long text. UTF-16 files are detected by BOM.
 - Partial runs: `profile -o A -o B` writes a per-run workbook + JSON. `combine` (results.py) rebuilds one workbook per system from the latest result of each object across all run JSONs: a Profiled result beats a later Failed one, unknown objects are ignored, never-run objects become status "Not run", and count_query_result/ui_count come from the current config. This lets users delete exports after profiling to save disk space. Output names never overwrite: `_unique_name` adds `_02`, `_03`...
+- `allow_fields` overrides are stored in `ObjectResult.allowed` (not `excluded`), so they don't count as "Fields excluded"; the Excluded fields tab lists them with status "Allowed (profiled)" and the matched pattern. `results.from_dict` defaults `allowed` to empty for older run JSONs.
 - `-o` names are matched case-insensitively; unknown names are an error (exit 2).
 - Reconciliation: `count_query_result` and `ui_count` come from config; the Summary formulas compare them with rows in export.
 
