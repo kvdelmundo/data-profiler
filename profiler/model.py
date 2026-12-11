@@ -67,6 +67,7 @@ class ObjectResult:
     query_file: str = ""
     count_query: str = ""
     warnings: list[str] = field(default_factory=list)
+    profile_mode: str = ""            # "in-memory" | "chunked" ("" in runs made before chunked mode)
     files: list[str] = field(default_factory=list)
     file_hashes: list[str] = field(default_factory=list)   # "name  sha256=..." per input file
     recent_share: Optional[float] = None

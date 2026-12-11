@@ -27,6 +27,10 @@ settings:
   picklist_max_distinct: 50     # fields with no metadata and this many distinct values or fewer are treated as code lists
   last_modified_bucket: month   # month | year
   null_values: [""]             # tokens counted as null; systems can override (e.g. SQL exports with NULL)
+  # Large tables (see README "Large tables"); results are identical in both modes.
+  chunked: auto                 # auto | always | never; per object: chunked: always|never
+  memory_budget_mb: 2000        # approximate memory for one table (8 GB VM: start at 2000)
+  chunk_rows: 200000            # rows read per chunk in chunked mode
 
 sensitive:
   # Field names matching these (case-insensitive regex) are excluded from queries and never read.

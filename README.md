@@ -82,6 +82,25 @@ Remove-Item exports\opus\Clients.csv, exports\opus\Orders.csv
 
 NetSuite has no simple metadata query, so list in-scope NetSuite fields under `fields:` in the config. Steps 2–3 are skipped for NetSuite.
 
+## Large tables
+
+Very large CSV exports (millions of rows) are profiled in **chunked mode** so they fit in memory on a small VM. The results are exactly the same as in-memory profiling. Nothing is sampled or approximated.
+
+```yaml
+settings:
+  chunked: auto          # auto | always | never
+  memory_budget_mb: 2000 # memory the profiler may use for one table
+  chunk_rows: 200000     # rows read per chunk
+```
+
+* **auto** (default) uses chunked mode when the export's size × the share of columns read × 10 is more than `memory_budget_mb`. **always** and **never** force a mode. To override one table, set `chunked: always` or `chunked: never` on that object.
+* In chunked mode, the profiler reads the file in `chunk_rows` pieces and keeps a running value→count tally for each column. To keep high-cardinality columns (IDs, GUIDs, timestamps) within budget, it processes columns in groups and reads the file once per group. Groups are sized from the first 10,000 rows. If a group still outgrows the budget, it's split in two and re-read. More groups means more passes over the file, so a lower budget is slower but safer.
+* The budget is approximate and comes on top of the memory Python itself needs, which is a few hundred MB. On an 8 GB VM, the default 2000 is a reasonable start. If the machine still runs short of memory, lower it.
+* Type inference and the SSN/card detectors use the full value tally in both modes, so their results don't depend on the mode.
+* Excel files (`.xlsx`) can't be read in chunks. They're always profiled in memory, with a note when chunked mode would have been used. Export large tables to CSV instead.
+* Chunked objects get the note *Profiled in chunked mode: N column group(s), …-row chunks* on their tab, and the console shows progress for each column group.
+* Splitting one table into several config objects with `include_only` (e.g. `OrderItems_part1` / `_part2`) isn't needed anymore.
+
 ## What the workbook contains
 
 * **Summary**: one row per object, showing core flag, status (Profiled / Deferred / Failed) with reason, rows in export, count-query result, and UI count (yellow cells can be filled in later). It includes reconciliation formulas (*Match* / *MISMATCH (±n)* / *Pending*), fields profiled, excluded, and flagged, last-modified range, the share modified in the last 12 months, and the source files.

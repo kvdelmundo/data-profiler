@@ -58,10 +58,12 @@ profiler/
   inputs.py     reads metadata files (FieldDefinition / INFORMATION_SCHEMA / generic), picklist files,
                 data exports (header-only read first, then usecols = allowed fields), type mapping
   safety.py     workspace guard, field exclusion, column assertion, value detectors (SSN, Luhn card)
-  stats.py      per-field stats, patterns, type inference, picklist usage, last-modified distribution
+  stats.py      FieldAccumulator (per-chunk update + finalize) for per-field stats, patterns, type
+                inference, picklist usage; last-modified distribution from value counts
   queries.py    builds SOQL / SuiteQL / SQL extraction, count, and metadata queries
   results.py    reads earlier run JSONs back; latest result per object for `combine` and `check`
-  runner.py     profile_object (never raises; failures become status=Failed), generate_queries
+  runner.py     profile_object (never raises; failures become status=Failed), chunked mode
+                (mode choice, column groups, re-split on overflow), generate_queries
   workbook.py   openpyxl writer; Summary reconciliation uses Excel formulas (UI count is a yellow input cell)
 config/profiling.yaml   real config (placeholders until the in-scope list is agreed)
 queries/ metadata/      committed; exports/ output/ git-ignored
@@ -71,10 +73,11 @@ tests/                  make_sample_data.py (fake data), sample_config.yaml, tes
 
 ## Key behaviours
 
-- Exports are read with `dtype=str`, so patterns reflect the original formatting; numbers/dates are parsed in `stats.py`.
+- Exports are read with `dtype=str`, so patterns reflect the original formatting; numbers/dates are parsed in `stats.py`. Parsed dates outside years 1–9999 (e.g. `-2`) count as unparseable instead of failing the table.
 - Column matching is case-insensitive (Data Loader uppercases headers). Multiple files per object via glob are concatenated; their headers must match.
 - `null_values` (per system or in settings) are treated as null; whitespace-only values are counted separately as blanks.
 - Field type comes from metadata when available (`map_type` in `inputs.py`), otherwise it's inferred (`infer_type`) and labelled "(inferred)". Low-cardinality unknown fields become code lists.
+- Large tables: `settings.chunked` (auto|always|never, per-object `chunked:` override), `memory_budget_mb`, `chunk_rows`. All stats come from `stats.FieldAccumulator`: an exact value->count map in first-appearance order, sorted at finalize with a stable sort (same order as `value_counts()`). In-memory mode is the same accumulator fed one chunk, so the two modes give identical results — keep it that way (any new statistic must be computable from the accumulator state, and be added to the equivalence tests). Chunked mode reads CSVs once per column group (`inputs.iter_chunks`, usecols = allowed columns only); a group that outgrows the budget is split and re-read. Excel is always in-memory (note added).
 - Patterns are computed on distinct values weighted by count (exact and fast). Long text is bucketed by length and its values are never shown.
 - Values are masked (top values, min/max) for long text, `mask_values` fields, and fields where value detectors fire.
 - Last-modified field: `last_modified_field` in config, else auto-detected from common names (`stats.LAST_MOD_CANDIDATES`).
@@ -95,5 +98,4 @@ tests/                  make_sample_data.py (fake data), sample_config.yaml, tes
 
 - Fill `config/profiling.yaml` with the agreed in-scope objects and sensitive rules; replace placeholder systems.
 - NetSuite: add metadata support if a usable field export is found (currently fields are listed in config).
-- Large tables: chunked/streaming profiling if exports exceed memory (currently loads one object's allowed columns at once).
 - Optional: per-run diff report comparing two JSON outputs.

@@ -250,3 +250,220 @@ def test_old_run_json_without_allowed_still_loads():
     r = from_dict({"system": "opus", "object": "x", "core": False, "status": "Profiled",
                    "excluded": [{"name": "a", "reason": "Listed in exclude_fields"}]})
     assert r.allowed == [] and r.excluded[0].name == "a"
+
+
+# ---------------------------------------------------------------- chunked (large-table) mode
+from copy import deepcopy  # noqa: E402
+from datetime import datetime as _dt, timezone as _tz  # noqa: E402
+
+from profiler import config as _config, runner  # noqa: E402
+
+NOW = _dt(2026, 12, 1, tzinfo=_tz.utc)
+COMPARED = ("status", "reason", "profiled_rows", "fields", "picklists", "last_modified",
+            "last_modified_field", "recent_share", "excluded", "allowed")
+
+
+def _profile(name, system="opus", **settings):
+    cfg = _config.load(CFG)
+    cfg = deepcopy(cfg)
+    cfg["settings"].update(settings)
+    sys_cfg = cfg["systems"][system]
+    obj = next(o for o in sys_cfg["objects"] if o["name"] == name)
+    return runner.profile_object(cfg, system, sys_cfg, obj, NOW)
+
+
+def _same(a, b):
+    from dataclasses import asdict
+    da, db = asdict(a), asdict(b)
+    for k in COMPARED:
+        assert da[k] == db[k], f"{a.object}: '{k}' differs between in-memory and chunked mode"
+
+
+def _csv_objects():
+    cfg = _config.load(CFG)
+    for sname, s in cfg["systems"].items():
+        for o in s["objects"]:
+            if not o.get("deferred") and not str(o.get("file", "")).endswith(".xlsx"):
+                yield sname, o["name"]
+
+
+@pytest.mark.parametrize("system,name", list(_csv_objects()))
+def test_chunked_matches_in_memory(system, name):
+    mem = _profile(name, system, chunked="never")
+    chk = _profile(name, system, chunked="always", chunk_rows=7, memory_budget_mb=0.001)
+    if mem.status == "Profiled":
+        assert mem.profile_mode == "in-memory" and chk.profile_mode == "chunked"
+        assert any(w.startswith("Profiled in chunked mode") for w in chk.warnings)
+    _same(mem, chk)
+
+
+def test_equivalence_table_covers_the_hard_cases():
+    r = _profile("order_items", chunked="always", chunk_rows=7, memory_budget_mb=0.001)
+    assert r.status == "Profiled" and r.profiled_rows == 1400
+    f = {x["Field"]: x for x in r.fields}
+    assert f["OrderItemId"]["Distinct count"] == 1400                     # high cardinality
+    assert f["Notes"]["Top values"].startswith("(long text")
+    assert f["StatusCode"]["Null count"] > 0 and f["StatusCode"]["Blank (whitespace) count"] > 0
+    assert "purple" in f["Tags"]["Used but not defined"]                    # multi-select split
+    assert "unparseable dates" in f["ShipDate"]["Flags"] and "future dates" in f["ShipDate"]["Flags"]
+    assert "non-numeric" in f["Qty"]["Flags"]
+    assert "(inferred)" in f["Channel"]["Type"]
+    assert r.last_modified and r.last_modified[-1]["Period"] == "(unparseable)" and r.recent_share is not None
+    note = next(w for w in r.warnings if w.startswith("Profiled in chunked mode"))
+    assert note == "Profiled in chunked mode: 10 column group(s), 7-row chunks."   # one group per column
+
+
+def test_chunked_regroups_when_estimate_is_too_low(monkeypatch):
+    """A group whose maps outgrow the budget is split and re-read; results stay identical."""
+    monkeypatch.setattr(runner, "_estimate_columns",
+                        lambda files, cols, chunk_rows: ({c: 0 for c in cols}, {c: 8.0 for c in cols}))
+    mem = _profile("order_items", chunked="never")
+    chk = _profile("order_items", chunked="always", chunk_rows=50, memory_budget_mb=0.01)
+    _same(mem, chk)
+    groups = int(re.search(r"(\d+) column group", " ".join(chk.warnings)).group(1))
+    assert 1 < groups <= 10
+
+
+def test_auto_mode_uses_file_size():
+    big = _profile("order_items", chunked="auto", memory_budget_mb=0.5)     # ~400 KB of CSV x 10 > 0.5 MB
+    small = _profile("invoice_taxes", chunked="auto", memory_budget_mb=0.5)
+    assert big.profile_mode == "chunked" and small.profile_mode == "in-memory"
+    per_object = _config.load(CFG)
+    assert runner._choose_mode({**per_object["settings"], "memory_budget_mb": 0.5},
+                               {"name": "x", "chunked": "never"}, [], 1, 1) == (False, [])
+
+
+def test_excel_input_falls_back_to_in_memory():
+    mem = _profile("policy", chunked="never")
+    chk = _profile("policy", chunked="always", chunk_rows=7, memory_budget_mb=0.001)
+    assert chk.profile_mode == "in-memory"
+    assert any("Excel exports can't be read in chunks" in w for w in chk.warnings)
+    _same(mem, chk)
+
+
+def test_invalid_chunked_setting():
+    r = runner.profile_object(_config.load(CFG), "opus", {"null_values": ["NULL"]},
+                              {"name": "order_items", "file": "tests/samples/opus/order_items_part*.csv",
+                               "chunked": "sometimes"}, NOW)
+    assert r.status == "Failed" and "chunked" in r.reason
+
+
+def test_old_run_json_without_profile_mode_loads():
+    from profiler.results import from_dict
+    assert from_dict({"system": "opus", "object": "x", "core": False, "status": "Profiled"}).profile_mode == ""
+
+
+_POOL = ["", " ", "  ", "NULL", "a", "A", " a", "a ", "b;c", "c; b", ";", "x\ny", 'quote"d', "comma,here",
+         "1", "1.5", "-2", "1,200", "1e3", "abc", "2024-01-02", "01/02/2024 10:00 PM", "2099-12-31",
+         "1800-01-01", "2024-02-30", "Café", "ü" * 300, "T", "false", "yes", "123-45-6789", "4111111111111111"]
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_chunked_matches_in_memory_random_data(seed, tmp_path):
+    """Messy random exports (encodings, split files, multi-line values, odd dates/numbers, masks,
+    include_only, null tokens) give identical results with random chunk sizes and budgets."""
+    import csv
+    import random
+    R = random.Random(seed)
+    cols = [f"c{i}" for i in range(R.randint(1, 6))] + (["LastModifiedDate"] if R.random() < .6 else [])
+    style = {c: R.choice(["pool", "unique", "date", "num", "low"]) for c in cols}
+
+    def val(c, i):
+        s = style[c]
+        if s == "unique":
+            return f"id{i:06d}" if R.random() > .1 else R.choice(_POOL)
+        if s == "date":
+            return R.choice([f"20{R.randint(10, 30)}-{R.randint(1, 12):02d}-{R.randint(1, 28):02d}", R.choice(_POOL)])
+        if s == "num":
+            return R.choice([str(R.randint(-9, 9999)), f"{R.uniform(0, 9):.3f}", R.choice(_POOL)])
+        return R.choice(["x", "y", "z", ""]) if s == "low" else R.choice(_POOL)
+
+    n = R.choice([0, 1, 2, 5, 13, 50, 300])
+    rows = [[val(c, i) for c in cols] for i in range(n)]
+    enc = R.choice(["utf-8", "utf-8-sig", "cp1252", "utf-16"])
+    per = max(1, -(-n // R.choice([1, 2, 3])))
+    for k, start in enumerate(range(0, max(n, 1), per)):
+        with open(tmp_path / f"part{k}.csv", "w", encoding=enc, newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(cols)
+            w.writerows(rows[start:start + per])
+    obj = {"name": "rand", "file": str(tmp_path / "part*.csv")}
+    if R.random() < .5:
+        types = {"date": "date", "num": "decimal", "unique": "varchar", "low": "select",
+                 "pool": R.choice(["varchar", "picklist (multi-select)", "text"])}
+        obj["fields"] = [{"name": c, "type": types[style[c]]} for c in cols if R.random() < .7]
+        if obj["fields"] and R.random() < .5:
+            obj["fields"][0]["picklist"] = ["x", "y", "a", "b"]
+    if R.random() < .3:
+        obj["mask_values"] = [R.choice(cols)]
+    if R.random() < .2:
+        obj["include_only"], obj["on_excluded_columns"] = R.sample(cols, R.randint(1, len(cols))), "skip"
+    sys_cfg = {"null_values": R.choice([[""], ["", "NULL"], ["NULL"]])}
+    bucket = R.choice(["month", "year"])
+
+    def run(**st):
+        cfg = deepcopy(_config.load(CFG))
+        cfg["settings"].update(st, last_modified_bucket=bucket)
+        return runner.profile_object(cfg, "x", sys_cfg, obj, NOW)
+
+    mem = run(chunked="never")
+    chk = run(chunked="always", chunk_rows=R.choice([1, 2, 3, 7, 64, 10**6]),
+              memory_budget_mb=R.choice([1e-6, 0.002, 0.05, 1000]))
+    assert mem.status == "Profiled", mem.reason
+    _same(mem, chk)
+
+
+def test_out_of_range_date_does_not_fail_the_table(tmp_path):
+    (tmp_path / "d.csv").write_text("Id,ShipDate,LastModifiedDate\n1,2024-01-02,-2\n2,-2,2024-05-06\n",
+                                    encoding="utf-8")
+    obj = {"name": "d", "file": str(tmp_path / "d.csv"), "fields": [{"name": "ShipDate", "type": "date"}]}
+    for mode in ("never", "always"):
+        cfg = deepcopy(_config.load(CFG))
+        cfg["settings"]["chunked"] = mode
+        r = runner.profile_object(cfg, "x", {}, obj, NOW)
+        assert r.status == "Profiled", r.reason
+        f = {x["Field"]: x for x in r.fields}
+        assert "1 unparseable dates" in f["ShipDate"]["Flags"] and f["ShipDate"]["Date min"] == "2024-01-02"
+        assert r.last_modified[-1] == {"Period": "(unparseable)", "Records": 1,
+                                       "% of records": None, "Cumulative %": None}
+
+
+def test_chunked_never_requests_excluded_columns(monkeypatch):
+    requested = []
+    real = pd.read_csv
+
+    def spy(*a, **k):
+        requested.extend(str(c).lower() for c in (k.get("usecols") or []))
+        return real(*a, **k)
+
+    monkeypatch.setattr(pd, "read_csv", spy)
+    r = _profile("Contact", "salesforce", chunked="always", chunk_rows=50, memory_budget_mb=0.001)
+    assert r.status == "Profiled" and r.profile_mode == "chunked"
+    assert requested and not {"ssn__c", "birthdate"} & set(requested)
+
+
+def test_cli_chunked_run_no_leaks_and_combine(monkeypatch):
+    import yaml
+    monkeypatch.setenv("PROFILING_REGION", "US")
+    cfg = yaml.safe_load((ROOT / "tests" / "sample_config.yaml").read_text(encoding="utf-8"))
+    cfg["settings"] = {"chunked": "always", "chunk_rows": 13, "memory_budget_mb": 0.003}
+    cfg["workspace"]["output_dir"] = "tests/output/chunked_cli"
+    path = ROOT / "tests" / "chunked_cli_config.yaml"
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    shutil.rmtree(ROOT / "tests" / "output" / "chunked_cli", ignore_errors=True)
+    try:
+        assert main(["profile", "-c", str(path), "-s", "salesforce", "-s", "opus"]) == 1   # bad exports fail
+        assert main(["combine", "-c", str(path), "-s", "opus"]) == 0
+    finally:
+        path.unlink(missing_ok=True)
+    out = ROOT / "tests" / "output" / "chunked_cli"
+    secret = set(pd.read_csv(ROOT / "tests/samples/salesforce/Contact_part1.csv", dtype=str)["SSN__c"])
+    secret |= set(pd.read_csv(ROOT / "tests/samples/opus/invoice_taxes.csv", dtype=str)["OldTaxIdNo"])
+    for f in out.rglob("*.*"):
+        text = f.read_text(encoding="utf-8") if f.suffix == ".json" else "\n".join(
+            str(c.value) for ws in load_workbook(f) for row in ws.iter_rows() for c in row if c.value is not None)
+        assert not any(v in text for v in secret), f"sensitive value leaked into {f.name}"
+    wb = load_workbook(sorted((out / "opus").glob("*_combined_*.xlsx"))[-1])
+    notes = wb["order_items"]["B9"].value
+    assert "Profiled in chunked mode: 10 column group(s), 13-row chunks." in notes
+    assert notes.count("on their own held more distinct values") == 1               # one note, not one per column

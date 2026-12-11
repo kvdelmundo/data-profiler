@@ -238,6 +238,50 @@ def read_columns(files: list[Path], columns: list[str], sheet=None, null_values=
     return df.apply(lambda col: col.where(~col.isin(nulls), None))
 
 
+EXCEL_SUFFIXES = (".xlsx", ".xlsm", ".xls")
+
+
+def is_excel(path: Path) -> bool:
+    return path.suffix.lower() in EXCEL_SUFFIXES
+
+
+def iter_chunks(files: list[Path], columns: list[str], null_values=("",), chunk_rows: int = 200_000):
+    """Yield the allow-listed columns of CSV exports in row chunks, files in order.
+
+    Same parsing as read_columns (dtype=str, no NA guessing, detected encoding, null tokens),
+    so every value is identical to the in-memory read. Columns are named as in `columns`.
+    Excluded columns are never loaded: usecols holds only the requested columns.
+    """
+    nulls = set(null_values)
+    for f in files:
+        lookup = {h.lower(): h for h in header(f)}
+        use = [lookup[c.lower()] for c in columns if c.lower() in lookup]
+        canon = {c.lower(): c for c in columns}
+        with pd.read_csv(f, dtype=str, usecols=use, keep_default_na=False, encoding=detect_encoding(f),
+                         low_memory=False, chunksize=chunk_rows) as reader:
+            for df in reader:
+                df.columns = [canon.get(c.strip().lower(), c.strip()) for c in df.columns]
+                yield df.apply(lambda col: col.where(~col.isin(nulls), None))
+
+
+def read_sample(path: Path, columns: list[str], nrows: int) -> pd.DataFrame:
+    """First rows of the allow-listed columns only (used to size column groups)."""
+    lookup = {h.lower(): h for h in header(path)}
+    use = [lookup[c.lower()] for c in columns if c.lower() in lookup]
+    df = _read_table(path, usecols=use, nrows=nrows)
+    df.columns = [c.strip() for c in df.columns]
+    return df
+
+
+def count_lines(path: Path) -> int:
+    """Newlines in the file (an upper bound on rows; quoted multi-line values count extra)."""
+    n = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            n += chunk.count(b"\n")
+    return n
+
+
 def sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:

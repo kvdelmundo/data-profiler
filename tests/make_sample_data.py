@@ -174,6 +174,38 @@ def main(out: Path):
         "TaxAmt": f"{R.uniform(1, 500):.2f}",
         "OldTaxIdNo": f"{R.randint(100,899)}-{R.randint(10,99)}-{R.randint(1000,9999)}",
     } for i in range(150)]).to_csv(op / "invoice_taxes.csv", index=False)
+
+    # OPUS order items, split over two files: the chunked-vs-in-memory equivalence test table.
+    # High-cardinality ID, code list, multi-select picklist, long text, NULL tokens, whitespace-only
+    # and padded values, bad numbers/dates, a column with no metadata (type inferred), last-modified.
+    pd.DataFrame([
+        {"COLUMN_NAME": "OrderItemId", "DATA_TYPE": "uniqueidentifier"},
+        {"COLUMN_NAME": "OrderId", "DATA_TYPE": "int"},
+        {"COLUMN_NAME": "StatusCode", "DATA_TYPE": "select", "Picklist Values": "OPEN;SHIPPED;CANCELLED;HELD"},
+        {"COLUMN_NAME": "Tags", "DATA_TYPE": "picklist (multi-select)", "Picklist Values": "red;green;blue;gold"},
+        {"COLUMN_NAME": "Qty", "DATA_TYPE": "decimal"},
+        {"COLUMN_NAME": "ShipDate", "DATA_TYPE": "date"},
+        {"COLUMN_NAME": "Notes", "DATA_TYPE": "nvarchar", "CHARACTER_MAXIMUM_LENGTH": "-1"},
+        {"COLUMN_NAME": "SkuCode", "DATA_TYPE": "varchar", "CHARACTER_MAXIMUM_LENGTH": "20"},
+        {"COLUMN_NAME": "ModifiedAt", "DATA_TYPE": "datetime2"},
+    ]).to_csv(meta / "opus_order_items.columns.csv", index=False)
+    rows = []
+    for i in range(1400):
+        rows.append({
+            "OrderItemId": f"{R.getrandbits(64):016x}-{i:05d}",
+            "OrderId": str(9000 + i // 4),
+            "StatusCode": R.choices(["OPEN", "SHIPPED", "CANCELLED", "LEGACY", "NULL", "  "], [30, 40, 10, 3, 10, 7])[0],
+            "Tags": R.choice(["red", "red;blue", "green; gold", "blue;red", "purple", "", "NULL"]),
+            "Qty": R.choice([str(R.randint(1, 40)), f"{R.uniform(0, 9):.2f}", "1,200", "n/a", "NULL"]),
+            "ShipDate": R.choice([_dt(2019).strftime("%Y-%m-%d"), "2099-01-01", "1890-05-05", "not a date", "NULL"]),
+            "Notes": "NULL" if i % 4 else "Customer asked for split delivery " * R.randint(1, 12),
+            "SkuCode": R.choice(["AB-1001", "AB-1002", " CD-77", "EF_9", "ab-1001"]),
+            "Channel": R.choice(["web", "store", "phone"]),        # not in metadata: type inferred
+            "ModifiedAt": R.choice([_dt(2021).strftime("%Y-%m-%d %H:%M:%S.0000000"), "NULL", "garbage"]),
+        })
+    df = pd.DataFrame(rows)
+    df.iloc[:700].to_csv(op / "order_items_part1.csv", index=False)
+    df.iloc[700:].to_csv(op / "order_items_part2.csv", index=False)
     print(f"Sample data written to {out}")
 
 

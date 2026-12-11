@@ -94,3 +94,9 @@ systems:
         exclude_fields: [InvoiceTaxId]
         allow_fields: [InvoiceTaxId, OldTaxIdNo]
         on_excluded_columns: skip
+      # chunked-vs-in-memory equivalence table (two export files)
+      - name: order_items
+        source_name: dbo.OrderItems
+        file: tests/samples/opus/order_items_part*.csv
+        metadata: tests/samples/metadata/opus_order_items.columns.csv
+        last_modified_field: ModifiedAt

@@ -6,7 +6,7 @@ formatting is kept for pattern profiling; numbers and dates are parsed here.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 
@@ -62,7 +62,9 @@ def _fmt_counts(vc: pd.Series, total: int, n: int) -> str:
 
 
 def parse_dates(s: pd.Series) -> pd.Series:
-    return pd.to_datetime(s, errors="coerce", utc=True, format="mixed")
+    d = pd.to_datetime(s, errors="coerce", utc=True, format="mixed")
+    # Years outside 1-9999 (e.g. "-2" read as year -2) can't be formatted: count them as unparseable.
+    return d.where((d.dt.year >= 1) & (d.dt.year <= 9999))
 
 
 def parse_numbers(s: pd.Series) -> pd.Series:
@@ -71,7 +73,12 @@ def parse_numbers(s: pd.Series) -> pd.Series:
 
 def infer_type(nonnull: pd.Series, vc: pd.Series, settings: dict) -> str:
     """Best-effort type for fields with no metadata."""
-    if nonnull.empty:
+    return _infer_type(vc, len(nonnull), int(nonnull.str.len().max()) if len(nonnull) else 0, settings)
+
+
+def _infer_type(vc: pd.Series, n_pop: int, max_len: int, settings: dict) -> str:
+    """infer_type on the full value->count map (vc sorted by count, descending)."""
+    if not n_pop:
         return M.STRING
     sample = vc.index.to_series().astype(str).str.strip().head(5000)
     if sample.str.lower().isin(_BOOL_SET).all():
@@ -80,34 +87,98 @@ def infer_type(nonnull: pd.Series, vc: pd.Series, settings: dict) -> str:
         return M.NUMBER
     if sample.str.match(_DATEISH_RE).mean() > 0.98 and parse_dates(sample).notna().mean() > 0.98:
         return M.DATETIME if sample.str.contains(_TIME_RE).any() else M.DATE
-    if nonnull.str.len().max() > LONG_TEXT_LEN:
+    if max_len > LONG_TEXT_LEN:
         return M.LONG_TEXT
-    if len(vc) <= settings["picklist_max_distinct"] and len(nonnull) >= 4 * len(vc):
+    if len(vc) <= settings["picklist_max_distinct"] and n_pop >= 4 * len(vc):
         return M.PICKLIST
     return M.STRING
 
 
 # ---------------------------------------------------------------- field profile
+def _merge_counts(target: dict, vc: pd.Series) -> None:
+    """Add a chunk's value counts to a running map. Dict order stays first-appearance order."""
+    pairs = zip(vc.index.tolist(), vc.to_numpy().tolist())
+    if not target:
+        target.update(pairs)
+        return
+    get = target.get
+    for k, c in pairs:
+        target[k] = get(k, 0) + c
+
+
+def _sorted_counts(counts: dict) -> pd.Series:
+    """Same order as Series.value_counts(): by count descending, ties in first-appearance order."""
+    s = pd.Series(list(counts.values()), index=pd.Index(list(counts.keys()), dtype="string"), dtype="int64")
+    return s.sort_values(ascending=False, kind="stable")
+
+
+class FieldAccumulator:
+    """Running state for one field, updated chunk by chunk, then finalized into the stats row.
+
+    The state is exact (row/null counts plus a value->count map in first-appearance order),
+    so the result does not depend on how the rows were split into chunks. Profiling a whole
+    column in memory is the same thing with a single chunk.
+    """
+
+    def __init__(self, meta: M.FieldMeta):
+        self.meta = meta
+        self.rows = 0
+        self.n_null = 0
+        self.counts: dict[str, int] = {}   # populated (non-blank) values, unstripped
+        self.blanks: dict[str, int] = {}   # whitespace-only values
+
+    def update(self, raw: pd.Series) -> None:
+        s = raw.astype("string")
+        null_mask = s.isna()
+        stripped = s.str.strip()
+        blank_mask = ~null_mask & (stripped == "")
+        self.rows += len(s)
+        self.n_null += int(null_mask.sum())
+        blanks = s[blank_mask]
+        if len(blanks):
+            _merge_counts(self.blanks, blanks.value_counts(sort=False))
+        nonnull = s[~null_mask & ~blank_mask]
+        if len(nonnull):
+            _merge_counts(self.counts, nonnull.value_counts(sort=False))
+
+    def distinct_entries(self) -> int:
+        return len(self.counts) + len(self.blanks)
+
+    def raw_value_counts(self) -> dict[str, int]:
+        """Every non-null value (blanks included), as the last-modified distribution needs."""
+        return {**self.counts, **self.blanks}
+
+    def finalize(self, settings: dict, detectors: list[str],
+                 now: datetime | None = None) -> tuple[dict, list[dict]]:
+        return _finalize(self, settings, detectors, now)
+
+
 def profile_field(raw: pd.Series, meta: M.FieldMeta, settings: dict, detectors: list[str],
                   now: datetime | None = None) -> tuple[dict, list[dict]]:
-    """Return (field_stats_row, picklist_rows)."""
-    now = now or datetime.now(timezone.utc)
-    rows = len(raw)
-    top_n = settings["top_n"]
-    s = raw.astype("string")
+    """Return (field_stats_row, picklist_rows) for a whole column (a single chunk)."""
+    acc = FieldAccumulator(meta)
+    acc.update(raw)
+    return acc.finalize(settings, detectors, now)
 
-    null_mask = s.isna()
-    stripped = s.str.strip()
-    blank_mask = ~null_mask & (stripped == "")
-    nonnull = s[~null_mask & ~blank_mask]
-    n_null, n_blank, n_pop = int(null_mask.sum()), int(blank_mask.sum()), len(nonnull)
+
+def _finalize(acc: FieldAccumulator, settings: dict, detectors: list[str],
+              now: datetime | None = None) -> tuple[dict, list[dict]]:
+    """Return (field_stats_row, picklist_rows)."""
+    meta = acc.meta
+    now = now or datetime.now(timezone.utc)
+    rows = acc.rows
+    top_n = settings["top_n"]
+    n_null, n_blank, n_pop = acc.n_null, sum(acc.blanks.values()), sum(acc.counts.values())
 
     is_multi = "multi" in meta.source_type.lower()
-    vc = nonnull.value_counts(dropna=True)  # distinct values with counts, descending
+    vc = _sorted_counts(acc.counts)          # distinct values with counts, descending
+    distinct = vc.index.to_series().reset_index(drop=True)   # distinct values (string dtype)
+    weights = vc.to_numpy()
+    lens = distinct.str.len()
     ftype = meta.type
     inferred = False
     if ftype == M.UNKNOWN:
-        ftype, inferred = infer_type(nonnull, vc, settings), True
+        ftype, inferred = _infer_type(vc, n_pop, int(lens.max()) if n_pop else 0, settings), True
 
     flags: list[str] = []
     stat = {
@@ -123,8 +194,8 @@ def profile_field(raw: pd.Series, meta: M.FieldMeta, settings: dict, detectors: 
         "Distinct count": int(len(vc)),
         "% Distinct": (len(vc) / n_pop) if n_pop else None,
         "Min": None, "Max": None,
-        "Min length": int(nonnull.str.len().min()) if n_pop else None,
-        "Max length": int(nonnull.str.len().max()) if n_pop else None,
+        "Min length": int(lens.min()) if n_pop else None,
+        "Max length": int(lens.max()) if n_pop else None,
         "Pattern count": None,
         "Top patterns": "",
         "Top values": "",
@@ -158,15 +229,15 @@ def profile_field(raw: pd.Series, meta: M.FieldMeta, settings: dict, detectors: 
     # ---- min/max/date range by type
     if n_pop:
         if ftype == M.NUMBER:
-            nums = parse_numbers(nonnull)
-            bad = int(nums.isna().sum())
+            nums = parse_numbers(distinct)
+            bad = int(weights[nums.isna().to_numpy()].sum())
             if bad:
                 flags.append(f"{bad:,} non-numeric values")
             if nums.notna().any():
                 stat["Min"], stat["Max"] = float(nums.min()), float(nums.max())
         elif ftype in (M.DATE, M.DATETIME):
-            d = parse_dates(nonnull)
-            bad = int(d.isna().sum())
+            d = parse_dates(distinct)
+            bad = int(weights[d.isna().to_numpy()].sum())
             if bad:
                 flags.append(f"{bad:,} unparseable dates")
             if d.notna().any():
@@ -174,8 +245,8 @@ def profile_field(raw: pd.Series, meta: M.FieldMeta, settings: dict, detectors: 
                 fmt = "%Y-%m-%d" if ftype == M.DATE else "%Y-%m-%d %H:%M:%S"
                 stat["Date min"], stat["Date max"] = dmin.strftime(fmt), dmax.strftime(fmt)
                 stat["Min"], stat["Max"] = stat["Date min"], stat["Date max"]
-                fut = int((d > pd.Timestamp(now)).sum())
-                old = int((d < pd.Timestamp("1900-01-01", tz="UTC")).sum())
+                fut = int(weights[(d > pd.Timestamp(now)).to_numpy()].sum())
+                old = int(weights[(d < pd.Timestamp("1900-01-01", tz="UTC")).to_numpy()].sum())
                 if fut:
                     flags.append(f"{fut:,} future dates")
                 if old:
@@ -198,8 +269,15 @@ def profile_field(raw: pd.Series, meta: M.FieldMeta, settings: dict, detectors: 
     # ---- picklist usage
     pick_rows: list[dict] = []
     if (meta.picklist or ftype == M.PICKLIST or is_multi) and n_pop and not masked:
-        used = nonnull.str.split(";").explode().str.strip() if is_multi else nonnull
-        uvc = used.value_counts()
+        if is_multi:   # split "a;b" into its values, in first-appearance order
+            parts: dict[str, int] = {}
+            for v, c in acc.counts.items():
+                for part in v.split(";"):
+                    part = part.strip()
+                    parts[part] = parts.get(part, 0) + c
+            uvc = _sorted_counts(parts)
+        else:
+            uvc = vc
         defined = {p.value: p for p in meta.picklist}
         if defined:
             for p in meta.picklist:
@@ -242,7 +320,7 @@ def profile_field(raw: pd.Series, meta: M.FieldMeta, settings: dict, detectors: 
         flags.append("Unique (candidate key)")
     if n_blank:
         flags.append(f"{n_blank:,} whitespace-only values")
-    if n_pop and ftype not in (M.LONG_TEXT,) and (nonnull != nonnull.str.strip()).any():
+    if n_pop and ftype not in (M.LONG_TEXT,) and (distinct != distinct.str.strip()).any():
         flags.append("Leading/trailing spaces")
     stat["Flags"] = "; ".join(flags)
     return stat, pick_rows
@@ -267,19 +345,37 @@ def find_last_modified(columns, configured: str | None) -> str | None:
 
 
 def last_modified_distribution(s: pd.Series, bucket: str) -> list[dict]:
-    d = parse_dates(s.dropna().astype("string"))
-    d = d.dropna()
-    if d.empty:
-        return []
+    """Distribution for a whole column (a single chunk)."""
+    counts: dict[str, int] = {}
+    _merge_counts(counts, s.dropna().astype("string").value_counts(sort=False))
+    return last_modified_from_counts(counts, bucket)[0]
+
+
+def last_modified_from_counts(counts: dict[str, int], bucket: str, now: datetime | None = None
+                              ) -> tuple[list[dict], float | None]:
+    """(distribution, share modified in the 12 months before `now`) from a value->count map
+    of every non-null value of the last-modified field."""
+    if not counts:
+        return [], None
+    keys = pd.Series(list(counts.keys()), dtype="string")
+    weights = pd.Series(list(counts.values()), dtype="int64")
+    d = parse_dates(keys)
+    ok = d.notna().to_numpy()
+    if not ok.any():
+        return [], None
+    d, w = d[ok], weights[ok]
     fmt = "%Y" if bucket == "year" else "%Y-%m"
-    keys = d.dt.tz_convert(None).dt.strftime(fmt)
-    vc = keys.value_counts().sort_index()
+    periods = d.dt.tz_convert(None).dt.strftime(fmt)
+    vc = w.groupby(periods.to_numpy()).sum().sort_index()
     total = int(vc.sum())
     out, cum = [], 0
     for k, c in vc.items():
         cum += int(c)
         out.append({"Period": k, "Records": int(c), "% of records": c / total, "Cumulative %": cum / total})
-    unparsed = int(s.notna().sum()) - total
+    unparsed = int(weights.sum()) - total
     if unparsed:
         out.append({"Period": "(unparseable)", "Records": unparsed, "% of records": None, "Cumulative %": None})
-    return out
+    recent = None
+    if now is not None:
+        recent = float(int(w[(d >= pd.Timestamp(now - timedelta(days=365))).to_numpy()].sum()) / total)
+    return out, recent
